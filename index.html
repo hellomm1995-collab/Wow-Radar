@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>আর্ডুইনো রাডার</title>
+<style>
+:root { color-scheme: dark; }
+body { margin:0; padding:12px; background:#151b1e; color:#d5f5df; font-family:system-ui,sans-serif; text-align:center; }
+button { font:inherit; padding:10px 18px; margin:4px; border:1px solid #4dff91; border-radius:8px; background:#10301f; color:#d5f5df; }
+canvas { display:block; width:100%; max-width:900px; margin:8px auto; background:#08130f; border-radius:12px; }
+.boxes { display:flex; gap:8px; max-width:900px; margin:auto; }
+.boxes div { flex:1; border:2px solid #d79a22; padding:6px; }
+.boxes b { display:block; font-size:1.6rem; }
+#banner { max-width:900px; margin:8px auto; padding:16px; font-size:1.5rem; font-weight:bold; background:#0d2417; }
+</style>
+</head>
+<body>
+<button id="usb">ফোন/ট্যাবে কানেক্ট (USB)</button>
+<button id="serial">কম্পিউটারে কানেক্ট</button>
+<button id="flip">দিক উল্টান</button>
+<p id="msg">বোতাম চেপে ন্যানো বেছে নিন।</p>
+<canvas id="radar" width="900" height="480"></canvas>
+<div class="boxes">
+  <div>কোণ<b id="ang">--</b></div>
+  <div>দূরত্ব<b id="dst">--</b></div>
+  <div>অবস্থা<b id="st">--</b></div>
+</div>
+<div id="banner">কানেক্টের অপেক্ষা…</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const g = $('radar').getContext('2d');
+const cx = 450, cy = 445, R = 400, MAX_CM = 100;
+let angle = 90, flipped = false, buffer = '';
+const hits = new Map();
+
+function point(a, r) {
+  const t = (flipped ? 180 - a : a) * Math.PI / 180;
+  return [cx + r * Math.cos(t), cy - r * Math.sin(t)];
+}
+function ray(a) {
+  g.beginPath(); g.moveTo(cx, cy); g.lineTo(...point(a, R)); g.stroke();
+}
+function draw() {
+  g.clearRect(0, 0, 900, 480);
+  g.lineWidth = 1; g.strokeStyle = '#1f6b42'; g.font = '16px system-ui'; g.textAlign = 'center';
+  for (let cm = 10; cm <= MAX_CM; cm += 10) {
+    g.beginPath(); g.arc(cx, cy, R * cm / MAX_CM, Math.PI, 2 * Math.PI); g.stroke();
+    g.fillStyle = '#9fe8bb'; g.fillText(cm, cx + R * cm / MAX_CM, cy + 20);
+  }
+  for (let a = 0; a <= 180; a += 30) {
+    ray(a);
+    g.fillStyle = '#d79a22'; g.fillText(a + '°', ...point(a, R + 22));
+  }
+  const now = Date.now();
+  for (const [a, h] of hits) {
+    const age = (now - h.time) / 5000;
+    if (age > 1) { hits.delete(a); continue; }
+    const far = h.d > 70;
+    g.globalAlpha = 1 - age * 0.8;
+    g.fillStyle = far ? '#2f6bff' : '#ff3b3b';
+    g.beginPath();
+    // ১০০ সেমির বাইরের বস্তু কিনারায় দেখাবে
+    g.arc(...point(a, R * Math.min(h.d, MAX_CM) / MAX_CM), h.d <= 40 ? 10 : 7, 0, 2 * Math.PI);
+    g.fill();
+  }
+  g.globalAlpha = 1;
+  g.lineWidth = 4; g.strokeStyle = '#d8ffe6'; ray(angle);
+  requestAnimationFrame(draw);
+}
+
+function show(line) {
+  const p = line.trim().split(',').map(Number);
+  if (p.length !== 3 || p.some(Number.isNaN)) return;
+  const [a, d, state] = p;
+  if (a < 0 || a > 180) return;
+  angle = a;
+  if (d > 0) hits.set(a, { d, time: Date.now() }); else hits.delete(a);
+  $('ang').textContent = a + '°';
+  $('dst').textContent = d > 0 ? d + ' cm' : '--';
+  const look = [
+    ['নিরাপদ', 'পর্যবেক্ষণ চলছে…', '#4dff91', '#0d2417'],
+    ['সতর্ক', '⚠ বিপদ সীমা! বস্তু ৭০ সেমির ভিতরে', '#ff8a5c', '#3a1a10'],
+    ['লক', '🔒 টার্গেট লক! অতি বিপদ সীমা', '#ff4d4d', '#4a0d0d']
+  ][state];
+  if (!look) return;
+  $('st').textContent = look[0]; $('st').style.color = look[2];
+  $('banner').textContent = look[1]; $('banner').style.background = look[3];
+}
+
+function feed(text) {
+  buffer += text;
+  const lines = buffer.split('\n');
+  buffer = lines.pop();
+  lines.forEach(show);
+}
+
+// কম্পিউটারের Chrome
+async function connectSerial() {
+  const port = await navigator.serial.requestPort();
+  await port.open({ baudRate: 9600 });
+  $('msg').textContent = 'কানেক্ট হয়েছে।';
+  const decoder = new TextDecoder(), reader = port.readable.getReader();
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      feed(decoder.decode(value, { stream: true }));
+    }
+  } finally {
+    reader.releaseLock();
+    await port.close().catch(() => {});
+  }
+}
+
+// Android ফোন/ট্যাব (CH340 চিপের ন্যানো)
+async function connectUsb() {
+  const dev = await navigator.usb.requestDevice({ filters: [{ vendorId: 0x1a86 }] });
+  await dev.open();
+  try {
+    if (!dev.configuration) await dev.selectConfiguration(1);
+    const itf = dev.configuration.interfaces[0];
+    await dev.claimInterface(itf.interfaceNumber);
+    const input = itf.alternate.endpoints.find(e => e.direction === 'in' && e.type === 'bulk');
+    const ctl = (request, value, index) => dev.controlTransferOut(
+      { requestType: 'vendor', recipient: 'device', request, value, index });
+    await ctl(0xa1, 0, 0);
+    await ctl(0x9a, 0x1312, 0xb282);   // 9600 baud
+    await ctl(0x9a, 0x0f2c, 0x0008);
+    await ctl(0x9a, 0x2518, 0x00c3);   // 8N1
+    await ctl(0xa4, 0xff9f, 0);
+    $('msg').textContent = 'কানেক্ট হয়েছে।';
+    const decoder = new TextDecoder();
+    let errors = 0;
+    while (dev.opened) {
+      try {
+        const r = await dev.transferIn(input.endpointNumber, 64);
+        if (r.status === 'stall') await dev.clearHalt('in', input.endpointNumber);
+        else feed(decoder.decode(r.data, { stream: true }));
+        errors = 0;
+      } catch (err) {
+        if (++errors > 3) throw err;
+        await new Promise(ok => setTimeout(ok, 300));
+      }
+    }
+  } finally {
+    await dev.close().catch(() => {});
+  }
+}
+
+$('flip').onclick = () => { flipped = !flipped; };
+async function start(connect, supported) {
+  if (!supported) {
+    $('msg').textContent = 'এই যন্ত্রে এই পদ্ধতি চলে না, অন্য বোতামটি চাপুন।';
+    return;
+  }
+  $('usb').disabled = $('serial').disabled = true;
+  buffer = '';
+  try {
+    await connect();
+    $('msg').textContent = 'সংযোগ বন্ধ হয়েছে।';
+  } catch (err) {
+    $('msg').textContent = 'সমস্যা: ' + err.message + ' (কেবল খুলে লাগিয়ে পেজ রিফ্রেশ করুন)';
+  }
+  $('usb').disabled = $('serial').disabled = false;
+}
+$('usb').onclick = () => start(connectUsb, navigator.usb);
+$('serial').onclick = () => start(connectSerial, navigator.serial);
+draw();
+</script>
+</body>
+</html>
